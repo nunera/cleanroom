@@ -241,7 +241,9 @@ async fn drive(plan: &Plan, case: &Case, paths: &Paths) -> Result<Outcome> {
         | CoreResponse::Tool { .. }
         | CoreResponse::Admitted { .. }
         | CoreResponse::AdmitRejected { .. }
-        | CoreResponse::LogVerified { .. } => Some(Finish::DetonateFailed {
+        | CoreResponse::LogVerified { .. }
+        | CoreResponse::CaseOpened { .. }
+        | CoreResponse::EvidenceAdded(_) => Some(Finish::DetonateFailed {
             error: "cleanroomd answered detonate with something else".to_owned(),
         }),
     };
@@ -302,6 +304,8 @@ async fn admit(link: &mut Link) -> Result<()> {
             CoreResponse::Exec(_)
             | CoreResponse::Tool { .. }
             | CoreResponse::LogVerified { .. }
+            | CoreResponse::CaseOpened { .. }
+            | CoreResponse::EvidenceAdded(_)
             | CoreResponse::Ok => bail!("cleanroomd answered admit with something else"),
         }
     }

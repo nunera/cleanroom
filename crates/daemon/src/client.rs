@@ -31,6 +31,54 @@ const QUICK_WAIT: Duration = Duration::from_mins(1);
 const DETONATE_WAIT: Duration = Duration::from_mins(12);
 /// How long one probe command may run.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long copying one evidence item may take; disk images run to many gigabytes.
+const CASE_ADD_WAIT: Duration = Duration::from_hours(6);
+
+/// `cleanroomd case open <title>`: prints the new case's id.
+///
+/// # Errors
+/// Fails if the daemon is unreachable or answers with an error.
+pub(crate) async fn case_open(socket: &Path, title: String) -> Result<ExitCode> {
+    match ask(socket, None, CoreRequest::CaseOpen { title }, QUICK_WAIT).await? {
+        CoreResponse::CaseOpened { case_id } => {
+            say(&format!(
+                "opened {case_id}; add evidence with `cleanroomd case add PATH`"
+            ))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        other => unexpected("case open", other),
+    }
+}
+
+/// `cleanroomd case add <path> [--name NAME]`: the daemon copies the path, so it is sent
+/// absolute.
+///
+/// # Errors
+/// Fails if the path cannot be resolved, or the daemon is unreachable or answers with an error.
+pub(crate) async fn case_add(socket: &Path, path: &Path, name: Option<String>) -> Result<ExitCode> {
+    let absolute =
+        std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
+    let path = absolute
+        .to_str()
+        .with_context(|| format!("{} is not a UTF-8 path", absolute.display()))?
+        .to_owned();
+    let started = Instant::now();
+    match ask(socket, None, CoreRequest::CaseAdd { path, name }, CASE_ADD_WAIT).await? {
+        CoreResponse::EvidenceAdded(item) => {
+            say(&format!(
+                "added /evidence/{}: {}, {} in {} file(s), {} ({} s)",
+                item.name,
+                crate::case::kind_label(item.kind),
+                crate::case::size_label(item.bytes),
+                item.files,
+                item.digest,
+                started.elapsed().as_secs()
+            ))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        other => unexpected("case add", other),
+    }
+}
 
 /// `cleanroomd admit <root>`: prints the verdict; exit 0 when admitted, 1 when rejected.
 ///
@@ -240,6 +288,7 @@ fn role_of(stratum: &str) -> Result<Role> {
 const fn op_label(request: &CoreRequest) -> &'static str {
     match request {
         CoreRequest::Reset => "reset",
+        CoreRequest::CaseStart { .. } => "case start",
         CoreRequest::Detonate { .. } => "detonate",
         CoreRequest::Tamper { .. } => "tamper",
         CoreRequest::Exec(_)
@@ -250,7 +299,9 @@ const fn op_label(request: &CoreRequest) -> &'static str {
         | CoreRequest::Enroll(_)
         | CoreRequest::Revoke(_)
         | CoreRequest::Admit { .. }
-        | CoreRequest::VerifyLog => "request",
+        | CoreRequest::VerifyLog
+        | CoreRequest::CaseOpen { .. }
+        | CoreRequest::CaseAdd { .. } => "request",
     }
 }
 
@@ -266,6 +317,8 @@ fn unexpected<T>(op: &str, response: CoreResponse) -> Result<T> {
         | CoreResponse::Admitted { .. }
         | CoreResponse::AdmitRejected { .. }
         | CoreResponse::LogVerified { .. }
+        | CoreResponse::CaseOpened { .. }
+        | CoreResponse::EvidenceAdded(_)
         | CoreResponse::Ok => bail!("cleanroomd answered {op} with something else"),
     }
 }

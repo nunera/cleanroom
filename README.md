@@ -229,6 +229,20 @@ nix develop -c cargo run --release -p cleanroom-tui -- --replay recordings/demo-
 
 `nix run github:nunera/cleanroom` runs `cleanroomd` straight from the flake, and `nix run github:nunera/cleanroom#agents -- run` runs the team.
 
+### Investigate your own evidence
+
+The ransomware scenario is one way to fill a case. Any evidence works: disk images (raw, E01, qcow2), memory captures (LiME, ELF core, Windows crash dumps, raw), packet captures, Windows event logs, plain logs and triage directories.
+
+```sh
+cleanroomd case open "Suspicious logins on web1"
+cleanroomd case add /cases/web1/disk.E01          # copied, hashed while copied, read-only
+cleanroomd case add /cases/web1/memory.lime --name web1-memory.lime
+cleanroomd case add /cases/web1/triage/           # symlinks and special files are left out
+cleanroomd case start --brief "alice says she never logged in at 3am"
+```
+
+The agents see each item at `/evidence/<name>`, read only, and the brief lists every item with its kind, size and digest. Every copy and seal is a receipt. `cleanroomd reset` closes the case; its files stay under `cases/<id>` in the state directory. The plan for where this goes is in [docs/plan.md](docs/plan.md).
+
 ## Reference
 
 The details, for anyone who wants them.
@@ -248,18 +262,21 @@ cleanroomd [--socket PATH] reset                        # re-seed the victim, cl
 cleanroomd [--socket PATH] detonate [SCENARIO]          # default ransomware; starts the investigation
 cleanroomd [--socket PATH] tamper [ROOT]                # flip a byte in a staged copy; the next admit is rejected
 cleanroomd [--socket PATH] run STRATUM [--timeout S] -- CMD...  # as that agent, under its grant: exit = CMD's, 124 timeout, 126 denied
+cleanroomd [--socket PATH] case open TITLE              # open a case; prints its id
+cleanroomd [--socket PATH] case add PATH [--name NAME]  # copy a file or directory into it, hashed and read-only
+cleanroomd [--socket PATH] case start [--brief TEXT]    # start the team on it
 cleanroomd [--socket PATH] probe [hunter|forensics]    # test the stratum's walls from inside, one receipt per wall
 cleanroomd reasoning SEQ [--state DIR]                 # offline: the reasoning behind model_call receipt SEQ; exit 1 if it changed
 cleanroomd plan validate FILE                           # offline: boot order, or the cycle witness
 ```
 
-`--repo` is where `scenario/` and `roots/` live (default: the nearest ancestor of the binary that has both, else the current directory). State lives in `$XDG_STATE_HOME/cleanroom`: `store/oci`, `store/containers-policy.json`, `store/staging/<root>`, `store/roots/<root>/rootfs`, `keys/cleanroomd.key`, `keys/members.ndjson`, `run/acme-fs/{share,drop,logs}`, `run/scratch/<role>`, `run/bin` and `receipts.ndjson`.
+`--repo` is where `scenario/` and `roots/` live (default: the nearest ancestor of the binary that has both, else the current directory). State lives in `$XDG_STATE_HOME/cleanroom`: `store/oci`, `store/containers-policy.json`, `store/staging/<root>`, `store/roots/<root>/rootfs`, `keys/cleanroomd.key`, `keys/members.ndjson`, `cases/<id>/{evidence,incoming,case.json}`, `run/acme-fs/{share,drop,logs}`, `run/no-evidence`, `run/scratch/<role>`, `run/bin` and `receipts.ndjson`.
 
 **Strata.** bubblewrap with every namespace unshared (so no network), no capabilities and a cleared environment. The admitted root is read only at `/`, with a fresh `/proc`, `/dev` and `/tmp`. No stratum can create a nested user namespace (`--disable-userns`, so `unshare -U -r` fails instead of handing a steered command uid 0), and bubblewrap refuses to start one where it can't enforce that (`--assert-userns-disabled`). Output is capped at 64 KiB per stream, timeouts at 5 minutes. A command whose stderr shows `Read-only file system` is `denied`, with a receipt and a status line.
 
 | Stratum | Root | Grant |
 | --- | --- | --- |
-| `hunter` | `debian` | `/evidence/acme-fs`, `/evidence/dropbox`, `/evidence/logs` and `/rules` read only; `/scratch` writable; `/nix/store` read only when the role holds admitted tools |
+| `hunter` | `debian` | the open case's evidence at `/evidence` and `/rules` read only; `/scratch` writable; `/nix/store` read only when the role holds admitted tools |
 | `forensics` | `alpine` | same as `hunter` |
 | `acme-fs` (victim) | `debian` | `/srv/acme-fs/{share,drop,logs}` writable; `/opt/cleanroom/bin` read only |
 | `rule-check` | `debian` | the clean seed and the evidence, read only, for checking the YARA rules agents write |
@@ -279,7 +296,7 @@ skopeo inspect --raw docker://docker.io/library/alpine@<digest> | sha256sum   # 
 
 **Probe.** `cleanroomd probe [hunter|forensics]` tests the walls from inside the stratum, as its agent, one command and one signed receipt per wall: only `lo` in `/proc/net/dev`, `CapEff` all zero, `unshare -U` refused, nothing in the environment but `HOME`, `LANG`, `TMPDIR`, `PATH` and `PWD` (a leaked variable is named, never printed), a write under `/evidence` denied by the kernel, and the invoking user's `$HOME` absent.
 
-**Tools.** `request_tool` for `yara`, `volatility3`, `tshark`, `file` or `binutils` from the pinned nixpkgs is allowed automatically. Any other well formed nix reference waits for a commander's signed `approve`, and OCI sources are denied. A granted tool's `bin` directories go first on the role's `PATH`. Hunter holds `yara` from the start, and the allowlist is built in the background so later grants are instant and work offline.
+**Tools.** `request_tool` for `yara`, `volatility3`, `sleuthkit`, `libewf`, `evtx`, `chainsaw`, `regripper`, `tshark`, `zeek`, `bulk_extractor`, `exiftool`, `file`, `binutils`, `ripgrep` or `jq` from the pinned nixpkgs is allowed automatically. Any other well formed nix reference waits for a commander's signed `approve`, and OCI sources are denied. A granted tool's `bin` directories go first on the role's `PATH`. Hunter holds `yara` from the start, and the allowlist is built in the background so later grants are instant and work offline. Hunter and Forensics have a shell (`exec`) with guardrails on or off: the walls keep the evidence safe, not a missing tool.
 
 **Detection rules the agents write.** Hunter writes a YARA rule for the attack it found and sends it with `submit_rule`. cleanroomd runs it in a sandbox twice, over the clean seed files and then over the evidence, and admits it into `/rules/agent-<name>.yar` only if it compiles, matches no clean file and matches some evidence. Otherwise the agent gets the reason and can fix it. Either way the verdict is a `yara_rule` receipt.
 
@@ -287,15 +304,15 @@ skopeo inspect --raw docker://docker.io/library/alpine@<digest> | sha256sum   # 
 
 **Approvals and members.** An `approve` must come from a human connection whose key signed the decision. Until someone is enrolled, any human key on the socket may approve, and the first `enroll` must be an admin enrolling their own key. After that only enrolled admins enroll or `revoke`, and only enrolled commanders and admins approve. A revoked key stops working at once and after restarts. The last admin can't be revoked.
 
-**Receipts.** `receipts.ndjson` holds one signed receipt per line; `seq` is the line number and `prev` the digest of the previous one. Every exec (allowed or denied), admission, tamper, detonation, tool grant, approval, enrollment, record update, memory move and reset is recorded, and so is every model call the agents make. `verify_log` reports the first entry that fails its signature or its chain.
+**Receipts.** `receipts.ndjson` holds one signed receipt per line; `seq` is the line number and `prev` the digest of the previous one. Every exec (allowed or denied), admission, tamper, detonation, case opened, evidence added, tool grant, approval, enrollment, record update, memory move and reset is recorded, and so is every model call the agents make. `verify_log` reports the first entry that fails its signature or its chain.
 
-**Evidence seal.** At detection cleanroomd hashes every file under `/evidence` into one digest. After every agent command it hashes them again: a denied command's status line adds "evidence unchanged: still matches the seal from receipt #N", which holds however the command hid its errors. A change is resealed with a new receipt and an `EVIDENCE CHANGED` status naming the files. `verify_log` compares the evidence with the seal from detection too, so a later reseal never hides a change.
+**Evidence seal.** Each item added to a case extends one digest over every file under `/evidence`, hashed while it is copied. After every agent command cleanroomd checks the evidence again, hashing only files whose device, inode, size, mtime or ctime changed, so multi-gigabyte images cost nothing between commands: a denied command's status line adds "evidence unchanged: still matches the seal from receipt #N", which holds however the command hid its errors. A change is resealed with a new receipt and an `EVIDENCE CHANGED` status naming the files. `verify_log` hashes every byte again and compares with the seal taken at intake, so a later reseal never hides a change.
 
 **Reasoning custody.** Nemotron returns its chain of thought beside every answer. cleanroomd stores it in `reasoning.ndjson` under the receipt's number and puts its digest and token count in the signed receipt. `cleanroomd reasoning SEQ` works offline and tells you whether the stored trace still matches.
 
 **Citation checks.** When an agent publishes a `finding`, cleanroomd checks every `/evidence/...` path it cites: does it exist, and did a command run for that agent touch it or a directory above it? The finding is never dropped, but a model that invents a source or cites a file it never opened is named in the record.
 
-**Scenario.** At startup and on `reset` the share is seeded again from `scenario/acme-fs`, and every asset in `scenario/assets.json` is published with all flags `no`. `detonate` runs `cleanroom-ransom` in the `acme-fs` stratum, compares the share with its seeding hashes (changed assets become `locked`, `accessed` and `modified`) and hashes the drop box: a byte for byte copy of a seeded file there is a staged copy, which makes its asset `accessed`. `exfiltrated` stays unknown, because a copy on the host isn't proof it left. Then it opens the incident and publishes `investigate`. `reset` takes a few milliseconds, keeps the receipts, and closes the incident so a still running investigation can't repaint the table.
+**Scenario.** At startup and on `reset` the share is seeded again from `scenario/acme-fs`, and every asset in `scenario/assets.json` is published with all flags `no`. `detonate` runs `cleanroom-ransom` in the `acme-fs` stratum, compares the share with its seeding hashes (changed assets become `locked`, `accessed` and `modified`) and hashes the drop box: a byte for byte copy of a seeded file there is a staged copy, which makes its asset `accessed`. `exfiltrated` stays unknown, because a copy on the host isn't proof it left. Then it acquires the share, drop box and logs into a new case (`/evidence/acme-fs`, `/evidence/dropbox`, `/evidence/logs`), opens the incident and publishes `investigate`. `reset` takes a few milliseconds, keeps the receipts and the case files, and closes the incident so a still running investigation can't repaint the table.
 
 </details>
 

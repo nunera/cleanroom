@@ -31,7 +31,7 @@ This is the contract between the three parts of Cleanroom. The Rust source of tr
 
 Every allowed or denied action appends a `Receipt` to a hash-chained log. `prev` is the digest of the previous signed receipt; the first entry uses `sha256:` followed by 64 zeros. `verify_log` walks the chain offline and reports the first break.
 
-Receipt actions: `admit_root`, `exec`, `write`, `tool_grant`, `approval`, `enroll`, `revoke`, `record_update`, `detonate`, `evidence_seal`, `model_call`, `yara_rule`, `memory_move` (a pager tier move: span id, digest of the span's exact bytes, new tier).
+Receipt actions: `admit_root`, `exec`, `write`, `tool_grant`, `approval`, `enroll`, `revoke`, `record_update`, `detonate`, `evidence_seal`, `model_call`, `yara_rule`, `memory_move` (a pager tier move: span id, digest of the span's exact bytes, new tier), `case_open` (`case_id`, `title`), `evidence_add` (`case_id` and the `EvidenceItem`: `name`, `kind`, `bytes`, `files`, `digest`, `skipped`).
 
 ## Daemon operations (`request.op`)
 
@@ -44,11 +44,14 @@ Receipt actions: `admit_root`, `exec`, `write`, `tool_grant`, `approval`, `enrol
 | `approve` | TUI (commander) | Body is `Signed<ApprovalDecision {subject_id, approved, at}>` under `cleanroom/v1/approval`. Response `ok`, then a `tool_decision` or `approval` bus event |
 | `enroll` | TUI (admin) | `ok` or `error` |
 | `revoke` | TUI (admin) | Body is `Signed<Revocation>` under `cleanroom/v1/revoke`. `ok`, or `error` when the signer is not an enrolled admin, the key is not enrolled, or it is the last admin. A later `enroll` of the same key reinstates it |
-| `detonate` | TUI | `ok`; scenario progress arrives as bus events, then the daemon publishes `investigate`. Scenario names: `ransomware` (exfil/persistence are stretch) |
+| `detonate` | TUI | `ok`; the daemon runs the scenario, acquires the victim's share, drop box and logs into a new case (`/evidence/acme-fs`, `/evidence/dropbox`, `/evidence/logs`), seals it and publishes `investigate`. Scenario names: `ransomware` and `ransomware-<variant>` |
 | `tamper` | TUI (demo opener) | `ok`. `root` names a root with a lock (`debian`, `alpine`); the demo uses `debian` |
 | `admit` | TUI / CLI | `admitted` or `admit_rejected` (names the layer, expected and actual digest) |
 | `verify_log` | TUI | `log_verified { entries, first_break }` |
-| `reset` | TUI / CLI | `ok` |
+| `reset` | TUI / CLI | `ok`. Closes the open case; its files stay under `cases/<id>` |
+| `case_open` | CLI (human) | Body `{title}`. `case_opened {case_id}`, or `error` while an incident is open. Opens the incident agents may write records for |
+| `case_add` | CLI (human) | Body `{path, name?}`: an absolute path on the daemon's host, a file or a directory. The daemon copies it to `cases/<id>/evidence/<name>` while hashing it, makes the copy read-only, records an `evidence_add` receipt and extends the seal (`evidence_seal` receipt). `evidence_added` with the `EvidenceItem`. `kind` comes from the first bytes: `e01_image`, `raw_disk_image`, `qcow2_image`, `vmdk_image`, `vhdx_image`, `lime_memory`, `elf_core`, `windows_crash_dump`, `windows_hibernation`, `raw_memory` (headerless, named `.mem` or `.vmem`), `pcap`, `pcapng`, `evtx`, `zip`, `seven_zip`, `gzip`, `xz`, `zstd`, `tar`, `text`, `directory` or `unknown`. Symlinks and special files in a directory are left out and counted in `skipped` |
+| `case_start` | CLI (human) | Body `{brief?}`. `ok`; the daemon publishes `investigate` with a brief that lists every item (path, kind, size, digest) and the commander's note. `error` with no evidence or when already started |
 
 ## Bus messages (`body.type`)
 
@@ -71,8 +74,8 @@ The TUI renders state from these events alone; it never reads the agents' files.
 
 | Stratum | Root | Mounts | Network | Notes |
 | --- | --- | --- | --- | --- |
-| `hunter` | `debian` (Debian bookworm) | evidence `read_only`, rules `/rules` `read_only`, scratch `read_write` | none | logs, YARA |
-| `forensics` | `alpine` (Alpine 3.21, busybox) + Nix tools | evidence `read_only`, rules `/rules` `read_only`, scratch `read_write` | none | volatility3 / tshark via tool requests |
+| `hunter` | `debian` (Debian bookworm) | the open case's evidence at `/evidence` `read_only`, rules `/rules` `read_only`, scratch `read_write` | none | logs, YARA |
+| `forensics` | `alpine` (Alpine 3.21, busybox) + Nix tools | the open case's evidence at `/evidence` `read_only`, rules `/rules` `read_only`, scratch `read_write` | none | volatility3 / tshark via tool requests |
 | `scribe` | minimal | incident record `append_only` (through the daemon) | none | no shell tools |
 | `containment` | none | none | none | proposals only; commander must approve |
 | `acme-fs` | `debian` | company share `read_write` | none | victim; the scenario runs here |

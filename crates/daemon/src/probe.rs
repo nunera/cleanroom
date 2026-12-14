@@ -58,7 +58,7 @@ impl Wall {
             Self::Capabilities => &["grep", "CapEff", "/proc/self/status"],
             Self::UserNamespaces => &["unshare", "-U", "true"],
             Self::Environment => &["env"],
-            Self::EvidenceReadOnly => &["touch", "/evidence/acme-fs/.cleanroom-probe"],
+            Self::EvidenceReadOnly => &["touch", "/evidence/.cleanroom-probe"],
             Self::HostHome => &["test", "-e", host_home],
         };
         argv.iter().map(|&arg| arg.to_owned()).collect()

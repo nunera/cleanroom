@@ -12,24 +12,35 @@ use sha2::{Digest as _, Sha256};
 
 use crate::record::ReceiptCounts;
 
-/// The victim's directories under the daemon's state and where agents see them.
-const MOUNTS: [(&str, &str); 3] = [
-    ("run/acme-fs/share", "/evidence/acme-fs"),
-    ("run/acme-fs/drop", "/evidence/dropbox"),
-    ("run/acme-fs/logs", "/evidence/logs"),
-];
+/// Where the daemon keeps case evidence, under its state directory; agents see each case's
+/// `evidence/` directory at `/evidence`.
+const CASES: &str = "cases";
+/// Where agents see the case evidence.
+const GUEST: &str = "/evidence";
 
 /// SHA-256 of every evidence file, by the path agents see.
 pub(crate) type Fingerprint = BTreeMap<String, String>;
 
-/// Hash every file the agents see under `/evidence`.
+/// Hash every file the agents see under `/evidence`, across the run's cases (each run's state
+/// directory holds one).
 ///
 /// # Errors
 /// Fails if a directory cannot be listed or a file cannot be read.
 pub(crate) fn fingerprint(state: &Path) -> Result<Fingerprint> {
     let mut hashes = BTreeMap::new();
-    for (host, guest) in MOUNTS {
-        let root = state.join(host);
+    let cases = state.join(CASES);
+    let entries = match fs::read_dir(&cases) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(hashes),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot list {}", cases.display()));
+        }
+    };
+    for case in entries {
+        let root = case
+            .with_context(|| format!("cannot list {}", cases.display()))?
+            .path()
+            .join("evidence");
         for path in files_under(&root)? {
             let relative = path
                 .strip_prefix(&root)
@@ -37,7 +48,7 @@ pub(crate) fn fingerprint(state: &Path) -> Result<Fingerprint> {
             let bytes =
                 fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
             hashes.insert(
-                format!("{guest}/{}", relative.display()),
+                format!("{GUEST}/{}", relative.display()),
                 hex::encode(Sha256::digest(&bytes)),
             );
         }

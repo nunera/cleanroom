@@ -729,6 +729,13 @@ impl State {
     ) {
         match response {
             CoreResponse::Ok => self.ok(request),
+            CoreResponse::CaseOpened { case_id } => {
+                self.notify(Tone::Good, format!("Opened case {case_id}."));
+            }
+            CoreResponse::EvidenceAdded(item) => self.notify(
+                Tone::Good,
+                format!("Added /evidence/{} ({}).", item.name, item.digest),
+            ),
             CoreResponse::Error { message } => {
                 if let Some(SentRequest::Decide { subject_id, .. }) = request {
                     self.mark_sent(subject_id, None);

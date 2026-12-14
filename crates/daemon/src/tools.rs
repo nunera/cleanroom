@@ -19,8 +19,27 @@ use tokio::process::Command;
 
 use crate::lock;
 
-/// Tools admitted without a human when requested from the pinned nixpkgs.
-pub(crate) const ALLOWLIST: [&str; 5] = ["yara", "volatility3", "tshark", "file", "binutils"];
+/// Tools admitted without a human when requested from the pinned nixpkgs: memory (volatility3),
+/// disk images including E01 (sleuthkit, libewf), Windows event logs (evtx, chainsaw), the
+/// registry (regripper), packets (tshark, zeek), carving and metadata (bulk_extractor,
+/// exiftool), and general analysis (yara, file, binutils, ripgrep, jq).
+pub(crate) const ALLOWLIST: [&str; 15] = [
+    "yara",
+    "volatility3",
+    "sleuthkit",
+    "libewf",
+    "evtx",
+    "chainsaw",
+    "regripper",
+    "tshark",
+    "zeek",
+    "bulk_extractor",
+    "exiftool",
+    "file",
+    "binutils",
+    "ripgrep",
+    "jq",
+];
 /// Tools a role holds from the start: Hunter works logs and YARA (the grants table).
 pub(crate) const BASELINE: [(Role, &str); 1] = [(Role::Hunter, "yara")];
 /// Longest a tool build may take.

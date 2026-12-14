@@ -132,12 +132,8 @@ impl std::fmt::Display for Placement {
     }
 }
 
-/// Evidence: the victim's share, as investigators see it.
-pub(crate) const EVIDENCE_SHARE: &str = "/evidence/acme-fs";
-/// Evidence: the victim's drop box.
-pub(crate) const EVIDENCE_DROP: &str = "/evidence/dropbox";
-/// Evidence: the victim's logs.
-pub(crate) const EVIDENCE_LOGS: &str = "/evidence/logs";
+/// Evidence: the open case's evidence directory, read-only for everyone who sees it.
+pub(crate) const EVIDENCE: &str = "/evidence";
 /// YARA rules.
 pub(crate) const RULES: &str = "/rules";
 /// The role's writable scratch space.
@@ -155,10 +151,8 @@ pub(crate) const VICTIM_BIN: &str = "/opt/cleanroom/bin";
 
 /// Every mount point a grant uses. bubblewrap cannot create a mount point inside a read-only
 /// root, so admission creates these in the unpacked tree before taking its digest.
-pub(crate) const MOUNT_POINTS: [&str; 10] = [
-    EVIDENCE_SHARE,
-    EVIDENCE_DROP,
-    EVIDENCE_LOGS,
+pub(crate) const MOUNT_POINTS: [&str; 8] = [
+    EVIDENCE,
     RULES,
     SCRATCH,
     NIX_STORE,
@@ -204,8 +198,9 @@ pub(crate) fn refusal(role: Role, stratum: &str) -> Option<String> {
     }
 }
 
-/// An investigator's grant: evidence and rules read-only, its scratch read-write, the Nix store
-/// read-only only when it holds admitted tools, no network.
+/// An investigator's grant: the case evidence (`evidence`, on the host) and rules read-only,
+/// its scratch read-write, the Nix store read-only only when it holds admitted tools, no
+/// network.
 ///
 /// # Errors
 /// Fails if a host path is not UTF-8.
@@ -214,11 +209,10 @@ pub(crate) fn investigator(
     role: Role,
     root: &Admitted,
     tools: &[Granted],
+    evidence: &Path,
 ) -> Result<Grant> {
     let mut mounts = vec![
-        mount(&layout.share(), EVIDENCE_SHARE, MountMode::ReadOnly)?,
-        mount(&layout.dropbox(), EVIDENCE_DROP, MountMode::ReadOnly)?,
-        mount(&layout.logs(), EVIDENCE_LOGS, MountMode::ReadOnly)?,
+        mount(evidence, EVIDENCE, MountMode::ReadOnly)?,
         mount(&layout.rules(), RULES, MountMode::ReadOnly)?,
         mount(&layout.scratch(role), SCRATCH, MountMode::ReadWrite)?,
     ];
@@ -261,22 +255,20 @@ pub(crate) const RULE_CHECK_SEED: &str = SCRATCH;
 /// Where the candidate rule's directory sits in the rule-check stratum.
 pub(crate) const RULE_CHECK_RULES: &str = RULES;
 
-/// The rule-check grant: the clean seed files at [`RULE_CHECK_SEED`], the evidence, and the
-/// directory holding only the candidate rule at [`RULE_CHECK_RULES`], all read-only, plus the
-/// Nix store for `yara`; no network.
+/// The rule-check grant: the clean seed files at [`RULE_CHECK_SEED`], the case evidence
+/// (`evidence`, on the host), and the directory holding only the candidate rule at
+/// [`RULE_CHECK_RULES`], all read-only, plus the Nix store for `yara`; no network.
 ///
 /// # Errors
 /// Fails if a host path is not UTF-8.
-pub(crate) fn rule_check(layout: &Layout, root: &Admitted) -> Result<Grant> {
+pub(crate) fn rule_check(layout: &Layout, root: &Admitted, evidence: &Path) -> Result<Grant> {
     Ok(Grant {
         stratum: RULE_CHECK.to_owned(),
         role: None,
         root: root.manifest.clone(),
         mounts: vec![
             mount(&layout.seed(), RULE_CHECK_SEED, MountMode::ReadOnly)?,
-            mount(&layout.share(), EVIDENCE_SHARE, MountMode::ReadOnly)?,
-            mount(&layout.dropbox(), EVIDENCE_DROP, MountMode::ReadOnly)?,
-            mount(&layout.logs(), EVIDENCE_LOGS, MountMode::ReadOnly)?,
+            mount(evidence, EVIDENCE, MountMode::ReadOnly)?,
             mount(&layout.rule_check(), RULE_CHECK_RULES, MountMode::ReadOnly)?,
             mount(Path::new(NIX_STORE), NIX_STORE, MountMode::ReadOnly)?,
         ],

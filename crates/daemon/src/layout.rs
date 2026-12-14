@@ -4,8 +4,9 @@
 //! State (default `$XDG_STATE_HOME/cleanroom`): `store/oci` (OCI layout),
 //! `store/containers-policy.json` (skopeo's trust policy), `store/staging/<root>` (copies
 //! admission verifies), `store/roots/<root>/rootfs` (unpacked), `keys/` (daemon key, enrolled
-//! members), `run/acme-fs/{share,drop,logs}` (live victim), `run/scratch/<role>`, `run/bin`
-//! (binaries placed into strata) and `receipts.ndjson`.
+//! members), `cases/<id>/{evidence,incoming,case.json}` (evidence the agents investigate),
+//! `run/acme-fs/{share,drop,logs}` (the live scenario victim), `run/no-evidence`,
+//! `run/scratch/<role>`, `run/bin` (binaries placed into strata) and `receipts.ndjson`.
 
 use std::env;
 use std::fs::{self, DirBuilder};
@@ -118,6 +119,17 @@ impl Layout {
     /// Binaries the daemon places into strata.
     pub(crate) fn bin(&self) -> PathBuf {
         self.state.join("run/bin")
+    }
+
+    /// Cases: `<this>/<id>/evidence` (mounted at `/evidence`), `<this>/<id>/incoming` (copies in
+    /// progress) and `<this>/<id>/case.json`. Never emptied by a reset.
+    pub(crate) fn cases(&self) -> PathBuf {
+        self.state.join("cases")
+    }
+
+    /// An empty directory mounted at `/evidence` while no case is open.
+    pub(crate) fn no_evidence(&self) -> PathBuf {
+        self.state.join("run/no-evidence")
     }
 
     /// The receipt log.

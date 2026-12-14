@@ -1494,6 +1494,8 @@ const fn response_kind(response: &CoreResponse) -> &'static str {
         CoreResponse::AdmitRejected { .. } => "admit_rejected",
         CoreResponse::LogVerified { .. } => "log_verified",
         CoreResponse::Ok => "ok",
+        CoreResponse::CaseOpened { .. } => "case_opened",
+        CoreResponse::EvidenceAdded(_) => "evidence_added",
         CoreResponse::Error { .. } => "error",
     }
 }

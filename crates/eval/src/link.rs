@@ -177,6 +177,8 @@ impl Link {
             | CoreResponse::Tool { .. }
             | CoreResponse::Admitted { .. }
             | CoreResponse::AdmitRejected { .. }
+            | CoreResponse::CaseOpened { .. }
+            | CoreResponse::EvidenceAdded(_)
             | CoreResponse::Ok => bail!("cleanroomd answered verify_log with something else"),
         }
     }

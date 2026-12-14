@@ -12,6 +12,7 @@
 )]
 
 mod bus;
+mod case;
 mod citations;
 mod client;
 mod daemon;
@@ -25,6 +26,7 @@ mod receipts;
 mod roots;
 mod rules;
 mod scenario;
+mod seal;
 mod server;
 mod strata;
 mod tools;
@@ -123,6 +125,38 @@ enum Command {
         /// What to do with the plan.
         #[command(subcommand)]
         action: PlanAction,
+    },
+    /// Work with cases: evidence from anywhere for the agents to investigate.
+    Case {
+        /// What to do with the case.
+        #[command(subcommand)]
+        action: CaseAction,
+    },
+}
+
+/// `cleanroomd case` actions.
+#[derive(Debug, Subcommand)]
+enum CaseAction {
+    /// Open a case. Prints its id.
+    Open {
+        /// What the case is about, for example "Suspicious logins on the DC".
+        title: String,
+    },
+    /// Copy a file or directory into the open case: hashed while copied, read-only, and mounted
+    /// at /evidence/NAME in the investigation strata. The daemon reads the path, so it must be
+    /// readable by the daemon's user.
+    Add {
+        /// Disk image, memory capture, packet capture, logs or a triage directory.
+        path: PathBuf,
+        /// Name under /evidence [default: the path's last component].
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Start the agent team on the open case.
+    Start {
+        /// What the commander already knows or wants looked at.
+        #[arg(long)]
+        brief: Option<String>,
     },
 }
 
@@ -238,6 +272,22 @@ async fn client_command(socket: Option<PathBuf>, command: Command) -> Result<Exi
             argv,
         } => client::run(&socket()?, &stratum, argv, Duration::from_secs(timeout)).await,
         Command::Probe { stratum } => client::probe(&socket()?, &stratum).await,
+        Command::Case {
+            action: CaseAction::Open { title },
+        } => client::case_open(&socket()?, title).await,
+        Command::Case {
+            action: CaseAction::Add { path, name },
+        } => client::case_add(&socket()?, &path, name).await,
+        Command::Case {
+            action: CaseAction::Start { brief },
+        } => {
+            client::simple(
+                &socket()?,
+                CoreRequest::CaseStart { brief },
+                "the team is on the case",
+            )
+            .await
+        }
     }
 }
 

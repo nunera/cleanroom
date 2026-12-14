@@ -11,22 +11,24 @@ use anyhow::{Context as _, Result, bail};
 use cleanroom_proto::sign::{self, key_id, verifying_key_from_hex};
 use cleanroom_proto::{
     Action, ApprovalDecision, Audience, BusBody, BusMessage, CoreRequest, CoreResponse,
-    ExecOutcome, ExecRequest, ExecResult, KeyId, Member, MemberRole, ModelCall, Outcome, Principal,
-    Revocation, Role, RuleSubmission, ScopeRecord, Signed, ToolDecision, ToolRequest, ToolSource,
-    domain,
+    EvidenceItem, ExecOutcome, ExecRequest, ExecResult, KeyId, Member, MemberRole, ModelCall,
+    Outcome, Principal, Revocation, Role, RuleSubmission, ScopeRecord, Signed, ToolDecision,
+    ToolRequest, ToolSource, domain,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 use tokio::task::spawn_blocking;
 
 use crate::bus::{Bus, Outbox, Subject};
+use crate::case::{self, OpenCase};
 use crate::citations;
-use crate::layout::Layout;
+use crate::layout::{self, Layout};
 use crate::members::Members;
 use crate::reasoning;
 use crate::roots::{self, Admitted, Roots, Verdict};
 use crate::rules;
 use crate::scenario::{self, Scenario};
+use crate::seal::{self, Seal};
 use crate::strata::{self, Captured, Launch, Placement};
 use crate::tools::{self, Granted, Grants, Policy};
 use crate::{keys, lock, now, receipts};
@@ -138,9 +140,11 @@ pub(crate) struct Daemon {
     scenario: Scenario,
     /// Enrolled members.
     members: Mutex<Members>,
-    /// The incident agents may write records for: declared by a detonation or a human's
-    /// `investigate`, cleared by a reset.
+    /// The incident agents may write records for: declared by a case, a detonation or a
+    /// human's `investigate`, cleared by a reset.
     open_incident: Mutex<Option<String>>,
+    /// The case whose evidence is mounted at `/evidence`; closed by a reset (its files stay).
+    case: Mutex<Option<OpenCase>>,
     /// Every command cleanroomd ran for each investigator in this incident, for citation checks;
     /// cleared by a reset.
     commands: Mutex<HashMap<Role, Vec<String>>>,
@@ -177,6 +181,7 @@ impl Daemon {
             scenario: Scenario::new(assets),
             members: Mutex::new(members),
             open_incident: Mutex::default(),
+            case: Mutex::default(),
             commands: Mutex::default(),
             key,
         });
@@ -291,24 +296,28 @@ impl Daemon {
         }
     }
 
-    /// Whether the investigator's path `guest` (under `/evidence`) exists on the host. A path
+    /// Whether the investigator's path `guest` (under `/evidence`) exists in the case. A path
     /// with `..` never does, so a citation cannot point outside the evidence.
     fn evidence_exists(&self, guest: &str) -> bool {
         if guest.split('/').any(|part| part == "..") {
             return false;
         }
-        [
-            (strata::EVIDENCE_SHARE, self.layout.share()),
-            (strata::EVIDENCE_DROP, self.layout.dropbox()),
-            (strata::EVIDENCE_LOGS, self.layout.logs()),
-        ]
-        .into_iter()
-        .any(|(mount, host)| {
-            guest.strip_prefix(mount).is_some_and(|rest| {
-                (rest.is_empty() || rest.starts_with('/'))
-                    && host.join(rest.trim_start_matches('/')).exists()
-            })
-        })
+        let Some(rest) = guest.strip_prefix(strata::EVIDENCE) else {
+            return false;
+        };
+        (rest.is_empty() || rest.starts_with('/'))
+            && self
+                .evidence_root()
+                .join(rest.trim_start_matches('/'))
+                .exists()
+    }
+
+    /// The host directory mounted at `/evidence`: the open case's evidence, else an empty
+    /// directory.
+    fn evidence_root(&self) -> PathBuf {
+        lock(&self.case)
+            .as_ref()
+            .map_or_else(|| self.layout.no_evidence(), OpenCase::evidence)
     }
 
     /// Answer one request.
@@ -334,6 +343,11 @@ impl Daemon {
             CoreRequest::Admit { root } => self.admit(peer, &root).await,
             CoreRequest::VerifyLog => self.verify_log(peer).await,
             CoreRequest::Reset => self.reset(peer).await,
+            CoreRequest::CaseOpen { title } => self.case_open(peer, &title).await,
+            CoreRequest::CaseAdd { path, name } => {
+                Box::pin(self.case_add(peer, &path, name)).await
+            }
+            CoreRequest::CaseStart { brief } => self.case_start(peer, brief).await,
         };
         result.unwrap_or_else(|error| {
             tracing::warn!(peer = %peer.name(), op, "{error:#}");
@@ -420,7 +434,7 @@ impl Daemon {
         std::fs::create_dir_all(&check_dir)
             .and_then(|()| std::fs::write(&candidate, &submission.source))
             .with_context(|| format!("cannot stage {}", candidate.display()))?;
-        let grant = strata::rule_check(&self.layout, &root)?;
+        let grant = strata::rule_check(&self.layout, &root, &self.evidence_root())?;
         let rule = format!("{}/{file}", strata::RULE_CHECK_RULES);
         let mut scans = Vec::with_capacity(2);
         for target in [strata::RULE_CHECK_SEED, "/evidence"] {
@@ -512,7 +526,7 @@ impl Daemon {
             }
         };
         let tools = self.grants.of(role);
-        let grant = strata::investigator(&self.layout, role, &root, &tools)?;
+        let grant = strata::investigator(&self.layout, role, &root, &tools, &self.evidence_root())?;
         let bins: Vec<PathBuf> = tools.into_iter().flat_map(|tool| tool.bins).collect();
         let launch = Launch {
             rootfs: &root.rootfs,
@@ -566,7 +580,9 @@ impl Daemon {
             | Action::EvidenceSeal { .. }
             | Action::ModelCall { .. }
             | Action::YaraRule { .. }
-            | Action::MemoryMove { .. } => String::new(),
+            | Action::MemoryMove { .. }
+            | Action::CaseOpen { .. }
+            | Action::EvidenceAdd { .. } => String::new(),
         };
         let seq = self.receipt(actor, action, receipt_outcome)?;
         if let ExecOutcome::Denied { reason } = &outcome {
@@ -584,50 +600,43 @@ impl Daemon {
         }))
     }
 
-    /// The evidence directories under their investigator names (`/evidence/<label>`).
-    fn evidence_dirs(&self) -> Vec<(&'static str, PathBuf)> {
-        vec![
-            ("acme-fs", self.layout.share()),
-            ("dropbox", self.layout.dropbox()),
-            ("logs", self.layout.logs()),
-        ]
-    }
-
-    /// Hash every evidence file now.
-    ///
-    /// # Errors
-    /// Fails if an evidence directory cannot be read.
-    async fn seal_evidence(&self) -> Result<scenario::Seal> {
-        let dirs = self.evidence_dirs();
-        spawn_blocking(move || scenario::seal(&dirs))
-            .await
-            .context("sealing the evidence panicked")?
-    }
-
-    /// Write an evidence seal receipt for `seal` and make it the current seal.
+    /// Write an evidence seal receipt for `seal` and make it the open case's current seal.
     ///
     /// # Errors
     /// Fails if the receipt cannot be written.
-    fn record_seal(&self, seal: scenario::Seal) -> Result<u64> {
+    fn record_seal(&self, seal: Seal) -> Result<u64> {
         let action = Action::EvidenceSeal {
             digest: seal.digest.clone(),
             files: u64::try_from(seal.len()).unwrap_or(u64::MAX),
         };
         let seq = self.receipt(Principal::System, action, Outcome::Allowed)?;
-        self.scenario.set_seal(Some((seal, seq)));
+        if let Some(case) = lock(&self.case).as_mut() {
+            case.seal = Some((seal, seq));
+        }
         Ok(seq)
     }
 
-    /// After `who` ran `command`: re-hash the evidence against the latest seal. A change is
-    /// sealed again with a new receipt and announced (the check only finds it; agents' strata
-    /// mount the evidence read-only, so it came from elsewhere); either way returns a note for a
-    /// denial's status line. `None` when no incident is sealed or the evidence cannot be read.
+    /// After `who` ran `command`: check the evidence against the latest seal, hashing only
+    /// files whose metadata changed. A change is sealed again with a new receipt and announced
+    /// (the check only finds it; agents' strata mount the evidence read-only, so it came from
+    /// elsewhere); either way returns a note for a denial's status line. `None` when no case is
+    /// sealed, evidence is being added, or the evidence cannot be read.
     async fn recheck_evidence(&self, who: &str, command: &str) -> Option<String> {
-        let (sealed, seq) = self.scenario.seal()?;
-        let now = match self.seal_evidence().await {
-            Ok(now) => now,
-            Err(error) => {
+        let (sealed, seq, root) = {
+            let case = lock(&self.case);
+            let case = case.as_ref().filter(|case| !case.adding)?;
+            let (sealed, seq) = case.seal.clone()?;
+            (sealed, seq, case.evidence())
+        };
+        let previous = sealed.clone();
+        let now = match spawn_blocking(move || seal::reseal(&root, &previous)).await {
+            Ok(Ok(now)) => now,
+            Ok(Err(error)) => {
                 tracing::warn!("cannot re-check the evidence after {who}'s command: {error:#}");
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!("re-checking the evidence after {who}'s command panicked: {error}");
                 return None;
             }
         };
@@ -1034,9 +1043,9 @@ impl Daemon {
     async fn detonate(&self, peer: &Peer, name: &str) -> Result<CoreResponse> {
         peer.human("detonate")?;
         let argv = scenario::detonation_argv(name)?;
-        let mut incident = self.scenario.incident().await;
-        if let Some(id) = incident.as_ref() {
-            bail!("acme-fs was already detonated ({id}); reset first");
+        let _incident = self.scenario.incident().await;
+        if let Some(id) = lock(&self.open_incident).clone() {
+            bail!("incident {id} is open; reset first");
         }
         let ransom = scenario::find_ransom(&self.layout)?;
         let root_name = self.root_of(strata::VICTIM)?;
@@ -1058,8 +1067,7 @@ impl Daemon {
             summary.exfiltrated.len(),
             summary.note
         ));
-        let id = self.declare(seq).await?;
-        *incident = Some(id);
+        self.declare(seq).await?;
         Ok(CoreResponse::Ok)
     }
 
@@ -1123,11 +1131,12 @@ impl Daemon {
         }
     }
 
-    /// Compare the share with its seeding hashes, publish the changed assets' scope, open the
-    /// incident and start the agents. Returns the incident id.
+    /// Compare the share with its seeding hashes, acquire the share, drop box and logs into a
+    /// new case (sealed), publish the changed assets' scope, open the incident and start the
+    /// agents. Returns the incident id.
     ///
     /// # Errors
-    /// Fails if the share cannot be read.
+    /// Fails if the share cannot be read or the evidence cannot be acquired.
     async fn declare(&self, receipt: u64) -> Result<String> {
         let share = self.layout.share();
         let drop_box = self.layout.dropbox();
@@ -1136,23 +1145,26 @@ impl Daemon {
             .await
             .context("the integrity check panicked")??;
         let at = now();
-        let seal = self.seal_evidence().await?;
-        let (digest, files) = (seal.digest.clone(), seal.len());
-        let sealed = self.record_seal(seal)?;
-        self.scenario.set_detection_seal(self.scenario.seal());
+        let id = self.open_case(&Principal::System, scenario::CASE_TITLE, &at)?;
+        for (name, host) in [
+            (scenario::SHARE_ITEM, self.layout.share()),
+            (scenario::DROP_ITEM, self.layout.dropbox()),
+            (scenario::LOGS_ITEM, self.layout.logs()),
+        ] {
+            self.add_item(&Principal::System, host, name).await?;
+        }
+        let (digest, files, sealed) = self
+            .start_case()
+            .context("the acquired evidence was not sealed")?;
         self.status(format!(
-            "evidence sealed at detection: {digest} over {files} files in {}, {} and {} (receipt #{sealed}); every agent command is checked against it",
-            strata::EVIDENCE_SHARE,
-            strata::EVIDENCE_DROP,
-            strata::EVIDENCE_LOGS
+            "evidence acquired into case {id} and sealed at detection: {digest} over {files} files under {} (receipt #{sealed}); every agent command is checked against it",
+            strata::EVIDENCE
         ));
         let measured = scenario::affected(self.scenario.assets(), &integrity, &at);
         self.scenario.set_measured(&measured);
         for record in measured {
             self.publish(BusBody::Scope(record));
         }
-        let id = scenario::incident_id(&at);
-        *lock(&self.open_incident) = Some(id.clone());
         self.publish(BusBody::Incident(scenario::incident(
             &id, &at, &integrity, receipt,
         )));
@@ -1161,6 +1173,211 @@ impl Daemon {
             brief: scenario::brief(&at, &integrity),
         });
         Ok(id)
+    }
+
+    /// `case_open {title}`: open a case for evidence from anywhere.
+    ///
+    /// # Errors
+    /// Fails for agents, a bad title, an incident that is already open, or if the case cannot
+    /// be created.
+    async fn case_open(&self, peer: &Peer, title: &str) -> Result<CoreResponse> {
+        peer.human("case_open")?;
+        let title = title.trim();
+        if title.is_empty() || title.len() > case::TITLE_MAX {
+            bail!("a case title has 1 to {} characters", case::TITLE_MAX);
+        }
+        let _incident = self.scenario.incident().await;
+        if let Some(id) = lock(&self.open_incident).clone() {
+            bail!("incident {id} is open; reset closes it first");
+        }
+        let case_id = self.open_case(&peer.principal, title, &now())?;
+        Ok(CoreResponse::CaseOpened { case_id })
+    }
+
+    /// Create `cases/<id>` and make it the open case and incident. Returns the id: the
+    /// incident id for `at`, with `-2`, `-3`… when that directory already exists.
+    ///
+    /// # Errors
+    /// Fails if the directories, manifest or receipt cannot be written.
+    fn open_case(&self, actor: &Principal, title: &str, at: &str) -> Result<String> {
+        let base = scenario::incident_id(at);
+        let cases = self.layout.cases();
+        let id = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base}-{n}")))
+            .find(|id| !cases.join(id).exists())
+            .context("no free case id")?;
+        let dir = cases.join(&id);
+        layout::private_dir(&case::evidence_dir(&dir))?;
+        layout::private_dir(&dir.join("incoming"))?;
+        let opened = OpenCase::new(id.clone(), title.to_owned(), at.to_owned(), dir);
+        opened.write_manifest()?;
+        let action = Action::CaseOpen {
+            case_id: id.clone(),
+            title: title.to_owned(),
+        };
+        let seq = self.receipt(actor.clone(), action, Outcome::Allowed)?;
+        *lock(&self.case) = Some(opened);
+        *lock(&self.open_incident) = Some(id.clone());
+        self.status(format!(
+            "{} opened case {id}: {title} (receipt #{seq})",
+            describe(actor)
+        ));
+        Ok(id)
+    }
+
+    /// `case_add {path, name}`: copy a file or directory into the open case.
+    ///
+    /// # Errors
+    /// Fails for agents, a relative path, a bad name, no open case, or a failed copy.
+    async fn case_add(
+        &self,
+        peer: &Peer,
+        path: &str,
+        name: Option<String>,
+    ) -> Result<CoreResponse> {
+        peer.human("case_add")?;
+        let source = PathBuf::from(path);
+        if !source.is_absolute() {
+            bail!("evidence is added by absolute path; {path} is relative");
+        }
+        let name = match name {
+            Some(name) => name,
+            None => case::default_name(&source)
+                .with_context(|| format!("{path} has no name to use; pass one"))?,
+        };
+        case::check_name(&name).map_err(anyhow::Error::msg)?;
+        let _incident = self.scenario.incident().await;
+        let item = self.add_item(&peer.principal, source, &name).await?;
+        Ok(CoreResponse::EvidenceAdded(item))
+    }
+
+    /// Copy `source` into the open case as `name`, hashing it on the way; record it, extend the
+    /// seal with it and make that the intake seal. The caller holds the incident guard.
+    ///
+    /// # Errors
+    /// Fails with no open case, a name already in it, a failed copy, or an unwritable receipt.
+    async fn add_item(&self, actor: &Principal, source: PathBuf, name: &str) -> Result<EvidenceItem> {
+        let (case_id, dir, base) = {
+            let mut case = lock(&self.case);
+            let case = case
+                .as_mut()
+                .context("no case is open; open one with `cleanroomd case open TITLE`")?;
+            case.adding = true;
+            (case.id.clone(), case.dir.clone(), case.seal.clone())
+        };
+        let copied = self.copy_item(source, &dir, name, base.map(|(seal, _)| seal)).await;
+        let added = copied.and_then(|(item, sealed)| {
+            let action = Action::EvidenceAdd {
+                case_id: case_id.clone(),
+                item: item.clone(),
+            };
+            let seq = self.receipt(actor.clone(), action, Outcome::Allowed)?;
+            let (digest, files) = (sealed.digest.clone(), sealed.len());
+            let sealed_seq = self.record_seal(sealed)?;
+            Ok((item, seq, digest, files, sealed_seq))
+        });
+        let mut case = lock(&self.case);
+        let mut case = case.as_mut().filter(|case| case.id == case_id);
+        if let Some(case) = case.as_deref_mut() {
+            case.adding = false;
+        }
+        let (item, seq, digest, files, sealed_seq) = added?;
+        if let Some(case) = case {
+            case.intake_seal.clone_from(&case.seal);
+            case.items.push(item.clone());
+            case.write_manifest()?;
+        }
+        let skipped = if item.skipped == 0 {
+            String::new()
+        } else {
+            format!(", {} symlinks or special files left out", item.skipped)
+        };
+        self.status(format!(
+            "{} added {}/{name} to case {case_id}: {}, {}{skipped}, {} (receipt #{seq}); evidence sealed as {digest} over {files} files (receipt #{sealed_seq})",
+            describe(actor),
+            strata::EVIDENCE,
+            case::kind_label(item.kind),
+            case::size_label(item.bytes),
+            item.digest
+        ));
+        Ok(item)
+    }
+
+    /// Copy one item into `cases/<id>/evidence/<name>` off the async runtime, and the seal
+    /// that results: `base` (the case's current seal, or a full seal of its evidence) plus the
+    /// new files, which are not read twice.
+    ///
+    /// # Errors
+    /// Fails if the copy or seal fails.
+    async fn copy_item(
+        &self,
+        source: PathBuf,
+        dir: &Path,
+        name: &str,
+        base: Option<Seal>,
+    ) -> Result<(EvidenceItem, Seal)> {
+        let evidence = case::evidence_dir(dir);
+        let staging = dir.join("incoming").join(name);
+        let name = name.to_owned();
+        spawn_blocking(move || {
+            let base = match base {
+                Some(base) => base,
+                None => seal::seal(&evidence)?,
+            };
+            let target = evidence.join(&name);
+            let (item, files) = case::ingest(&source, &staging, &target, &name)?;
+            let sealed = base.with_files(&evidence, &files)?;
+            Ok((item, sealed))
+        })
+        .await
+        .context("copying evidence panicked")?
+    }
+
+    /// `case_start {brief}`: start the agent team on the open case.
+    ///
+    /// # Errors
+    /// Fails for agents, no open case, a case without evidence, or one already started.
+    async fn case_start(&self, peer: &Peer, brief: Option<String>) -> Result<CoreResponse> {
+        peer.human("case_start")?;
+        let _incident = self.scenario.incident().await;
+        let (digest, files, sealed) = self.start_case()?;
+        let (id, brief) = {
+            let case = lock(&self.case);
+            let case = case.as_ref().context("the case was closed")?;
+            (case.id.clone(), case.brief(brief.as_deref()))
+        };
+        self.status(format!(
+            "{} started the team on case {id}: evidence sealed as {digest} over {files} files (receipt #{sealed}); every agent command is checked against it",
+            peer.name()
+        ));
+        self.publish(BusBody::Investigate {
+            incident_id: id,
+            brief,
+        });
+        Ok(CoreResponse::Ok)
+    }
+
+    /// Mark the open case started and return its intake seal: digest, file count and receipt.
+    ///
+    /// # Errors
+    /// Fails with no open case, no evidence, or a case already started.
+    fn start_case(&self) -> Result<(String, usize, u64)> {
+        let mut case = lock(&self.case);
+        let case = case
+            .as_mut()
+            .context("no case is open; open one with `cleanroomd case open TITLE`")?;
+        if case.started {
+            bail!("the team is already working case {}", case.id);
+        }
+        let (seal, seq) = case.intake_seal.clone().with_context(|| {
+            format!(
+                "case {} has no evidence yet; add some with `cleanroomd case add PATH`",
+                case.id
+            )
+        })?;
+        case.started = true;
+        let files = seal.len();
+        Ok((seal.digest, files, seq))
     }
 
     /// `verify_log`.
@@ -1180,18 +1397,23 @@ impl Daemon {
                 report.entries
             )),
         }
-        if let Some((sealed, seq)) = self.scenario.detection_seal() {
-            let now = self.seal_evidence().await?;
+        let intake = lock(&self.case)
+            .as_ref()
+            .and_then(|case| Some((case.intake_seal.clone()?, case.evidence())));
+        if let Some(((sealed, seq), root)) = intake {
+            let now = spawn_blocking(move || seal::seal(&root))
+                .await
+                .context("hashing the evidence panicked")??;
             let changed = sealed.differences(&now);
             if changed.is_empty() {
                 self.status(format!(
-                    "evidence verified: {} files match the seal taken at detection (receipt #{seq}, {})",
+                    "evidence verified: {} files match the seal taken at intake (receipt #{seq}, {})",
                     now.len(),
                     sealed.digest
                 ));
             } else {
                 self.status(format!(
-                    "evidence DIFFERS from the seal taken at detection (receipt #{seq}): {}",
+                    "evidence DIFFERS from the seal taken at intake (receipt #{seq}): {}",
                     changed.join(", ")
                 ));
             }
@@ -1212,8 +1434,8 @@ impl Daemon {
         Ok(CoreResponse::Ok)
     }
 
-    /// Re-seed the victim, drop staged copies and incident grants, clear the incident, and
-    /// publish every asset's baseline.
+    /// Re-seed the victim, close the case (its files stay under `cases/`), drop staged copies
+    /// and incident grants, clear the incident, and publish every asset's baseline.
     ///
     /// # Errors
     /// Fails if the seed cannot be copied or the receipt cannot be written.
@@ -1223,11 +1445,11 @@ impl Daemon {
                   interleave with it. `allow`, not `expect`: nursery lints only run under the strict profile"
     )]
     async fn restore(&self, actor: &Principal) -> Result<()> {
-        let mut incident = self.scenario.incident().await;
+        let _incident = self.scenario.incident().await;
         // Before re-seeding: a command still running must not compare a fresh share with the
-        // old incident's seal.
-        self.scenario.set_seal(None);
-        self.scenario.set_detection_seal(None);
+        // old case's seal.
+        let closed = lock(&self.case).take().map(|case| case.id);
+        layout::private_dir(&self.layout.no_evidence())?;
         self.roots.discard_staging().await?;
         let layout = self.layout.clone();
         let baseline = spawn_blocking(move || scenario::reseed(&layout))
@@ -1239,7 +1461,11 @@ impl Daemon {
         lock(&self.commands).clear();
         self.grants.reset();
         self.bus.clear_incident();
-        *incident = None;
+        if let Some(id) = closed {
+            self.status(format!(
+                "case {id} closed; its evidence stays under cases/{id} in the state directory"
+            ));
+        }
         let action = Action::Write {
             stratum: strata::VICTIM.to_owned(),
             path: format!(
@@ -1490,6 +1716,9 @@ const fn op_name(request: &CoreRequest) -> &'static str {
         CoreRequest::Admit { .. } => "admit",
         CoreRequest::VerifyLog => "verify_log",
         CoreRequest::Reset => "reset",
+        CoreRequest::CaseOpen { .. } => "case_open",
+        CoreRequest::CaseAdd { .. } => "case_add",
+        CoreRequest::CaseStart { .. } => "case_start",
     }
 }
 

@@ -216,6 +216,70 @@ pub struct ModelCall {
     pub reasoning_tokens: Option<u64>,
 }
 
+// ---------- Cases and evidence ----------
+
+/// What an evidence item looks like, from its first bytes (and, for raw memory, its name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    /// EnCase / Expert Witness disk image segment (`EVF`).
+    E01Image,
+    /// Raw disk image with an MBR or GPT partition table.
+    RawDiskImage,
+    Qcow2Image,
+    VmdkImage,
+    VhdxImage,
+    /// LiME memory capture.
+    LimeMemory,
+    /// ELF core file, for example QEMU's `dump-guest-memory`.
+    ElfCore,
+    WindowsCrashDump,
+    WindowsHibernation,
+    /// No header; named like a raw memory capture (`.mem`, `.vmem`).
+    RawMemory,
+    Pcap,
+    Pcapng,
+    /// Windows event log (`ElfFile`).
+    Evtx,
+    Zip,
+    SevenZip,
+    Gzip,
+    Xz,
+    Zstd,
+    Tar,
+    /// Readable text, such as a log.
+    Text,
+    /// A directory of files, such as a triage collection.
+    Directory,
+    Unknown,
+}
+
+/// One item of evidence in a case, as cleanroomd copied and sealed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceItem {
+    /// Its name under `/evidence` in the investigation strata.
+    pub name: String,
+    pub kind: EvidenceKind,
+    /// Total bytes copied.
+    pub bytes: u64,
+    /// Regular files copied (1 for a file).
+    pub files: u64,
+    /// `sha256:` of the file, or of the directory's manifest (one `<path>\0<file hash>\n` line
+    /// per file in path order).
+    pub digest: Digest,
+    /// Symbolic links and special files in a directory that were not copied.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u64,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 // ---------- Receipts (hash-chained, signed action log) ----------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +351,17 @@ pub enum Action {
         /// Digest of the span's exact bytes.
         digest: Digest,
         to: Tier,
+    },
+    /// A human opened a case: the incident that evidence is added to.
+    CaseOpen {
+        case_id: String,
+        title: String,
+    },
+    /// cleanroomd copied one item of evidence into the open case, hashed it and made it
+    /// read-only.
+    EvidenceAdd {
+        case_id: String,
+        item: EvidenceItem,
     },
 }
 
@@ -703,6 +778,23 @@ pub enum CoreRequest {
     },
     VerifyLog,
     Reset,
+    /// Open a case: the incident that evidence is added to. Humans only.
+    CaseOpen {
+        title: String,
+    },
+    /// Copy a file or directory on the daemon's host (an absolute path) into the open case,
+    /// under `name` (default: the path's last component). Humans only.
+    CaseAdd {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Start the agent team on the open case, with an optional brief from the human. Humans
+    /// only.
+    CaseStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +821,10 @@ pub enum CoreResponse {
         first_break: Option<u64>,
     },
     Ok,
+    CaseOpened {
+        case_id: String,
+    },
+    EvidenceAdded(EvidenceItem),
     Error {
         message: String,
     },
